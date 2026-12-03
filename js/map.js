@@ -139,6 +139,8 @@ pane("reference", 405); pane("live", 406); pane("towns", 460);
 CATS.forEach((c, i) => { c.pane = pane("cat" + i, 440 - i); });
 
 // ---------------------------------------------------------------- helpers
+// Only plain http(s) links are ever made clickable (defence in depth: no javascript:, data: or other schemes)
+const safeUrl = u => /^https?:\/\/[^\s"'<>]+$/i.test(String(u || "")) ? String(u) : "";
 const esc = s => String(s ?? "").replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 // no-cache: revalidate with the server so refreshed data shows without a hard reload
 const getJSON = f => fetch(`data/${f}.geojson`, { cache: "no-cache" }).then(r => { if (!r.ok) throw new Error(f); return r.json(); });
@@ -160,7 +162,7 @@ function concessionPopup(p) {
     ["Comment deadline", p["Comment deadline"], "deadline"],
     ["Submitted", p.Submitted], ["Issued", p.Issued], ["Expires", p.Expires],
     ["HDSA", p.HDSA],
-    ["More information", (p.Links || []).map(u => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(shortUrl(u))}</a>`).join("<br>"), "", true],
+    ["More information", (p.Links || []).filter(safeUrl).map(u => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(shortUrl(u))}</a>`).join("<br>"), "", true],
     ["Record ID", p.id, "meta"],
     ["Source", p.Source, "meta"],
   ];
@@ -169,7 +171,7 @@ function concessionPopup(p) {
 }
 
 // Friendlier names for the fields that recur across the DMPR reference layers
-const NICE = { cur_nme: "Name", proc_doc: "Declaration (gazette)", site_type: "Type", d_dclar: "Declared", legal_stat: "Legal status", sitename: "Site",
+const NICE = { cur_nme: "Name", proc_doc: "Declaration (gazette)", notice: "Declaration notice", area_ha: "Area (ha), per notice", boundary_note: "Boundary", site_type: "Type", d_dclar: "Declared", legal_stat: "Legal status", sitename: "Site",
   siteno: "Location", site_categ: "Category", grading: "Grading", declaratio: "Declaration", tfca: "Name",
   abbr: "Abbreviation", treatystat: "Treaty status", MUNICNAME: "Municipality", MAP_TITLE: "Name",
   DISTRICT_N: "District", DESCRIPTIO: "Description", LINKNAME: "Line", STATIONA: "From", STATIONB: "To",
@@ -178,12 +180,12 @@ function genericPopup(label, p) {
   const skip = /^(fid|objectid|shape|gis_area|latitude|longitude|eid|object id)/i;
   const rows = Object.entries(p).filter(([k, v]) => v !== null && v !== "" && v !== "Null" && !skip.test(k)).slice(0, 12);
   return `<table><tr><th colspan="2">${esc(label)}</th></tr>` +
-    rows.map(([k, v]) => `<tr><th>${esc(NICE[k] || k.replace(/_/g, " "))}</th><td>${/^https?:\/\/\S+$/.test(v) ? `<a href="${esc(v)}" target="_blank" rel="noopener">Open document</a>` : esc(v)}</td></tr>`).join("") + "</table>";
+    rows.map(([k, v]) => `<tr><th>${esc(NICE[k] || k.replace(/_/g, " "))}</th><td>${safeUrl(v) ? `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer">Open document</a>` : esc(v)}</td></tr>`).join("") + "</table>";
 }
 
 function highlight(e) {
   const l = e.target;
-  if (l.setStyle) l.setStyle({ fillColor: "#ffff00", fillOpacity: 1 });
+  if (l.setStyle) l.setStyle({ fillColor: "#ffff00", fillOpacity: .3 });  // see-through, so overlapping layers stay visible
 }
 
 // ---------------------------------------------------------------- basemaps (off by default, like the current map)
