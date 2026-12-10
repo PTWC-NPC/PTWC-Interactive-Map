@@ -89,9 +89,9 @@ const REFERENCE = [
 const LIVE = [
   { title: "Property and cadastral (DMPR, zoom in)", items: [
     { label: "Farms", query: 25, color: "#212529", width: 1.4, minZoom: 11,
-      name: p => p.FARMNAME, fields: { FARMNAME: "Farm", FARMNO: "Farm number", SG_CODE: "SG code", PROVINCE: "Province" } },
+      name: p => p.FARMNAME, tag: p => p.FARMNO, tagMaxZoom: 12, fields: { FARMNAME: "Farm", FARMNO: "Farm number", SG_CODE: "SG code", PROVINCE: "Province" } },
     { label: "Farm portions", query: 75, color: "#495057", width: .8, minZoom: 13,
-      name: p => `Portion ${p.PORTION} of farm ${p.PARCEL_NO}`,
+      name: p => `Portion ${p.PORTION} of farm ${p.PARCEL_NO}`, tag: p => `${p.PARCEL_NO}/${p.PORTION}`,
       fields: { PARCEL_NO: "Farm number", PORTION: "Portion", MAJ_REGION: "Registration division", PRCL_KEY: "Parcel key", PROVINCE: "Province" } },
     { label: "Holdings", ids: [28], minZoom: 11 },
     { label: "Erfs", ids: [27], minZoom: 13 },
@@ -135,7 +135,7 @@ map.attributionControl.setPrefix(
   '<a href="https://leafletjs.com" target="_blank">Leaflet</a>');
 const pane = (name, z) => { map.createPane(name).style.zIndex = z; return name; };
 pane("basemap", 200); pane("africa", 401); pane("sa", 402); pane("rivers", 403); pane("eez", 404);
-pane("reference", 405); pane("live", 406); pane("towns", 460);
+pane("reference", 405); pane("live", 406); pane("n7", 450); pane("towns", 460);
 CATS.forEach((c, i) => { c.pane = pane("cat" + i, 440 - i); });
 
 // ---------------------------------------------------------------- helpers
@@ -188,6 +188,62 @@ function highlight(e) {
   if (l.setStyle) l.setStyle({ fillColor: "#ffff00", fillOpacity: .3 });  // see-through, so overlapping layers stay visible
 }
 
+// ---------------------------------------------------------------- one popup for everything under the pointer
+// Shapes do not open their own popup. They hand their text over, and a click on the map collects every shape
+// under the pointer (plus the DMPR live layers) into one popup with arrows to step through them.
+L.Path.include({
+  bindPopup(html) { this._info = String(html); return this; },
+  openPopup() { showInfo([this._info], this.getBounds().getCenter()); return this; },
+});
+const infoTitle = html => {
+  const m = /^<table><tr><th colspan="2">([^<]*)/.exec(html) || /<th>Rights Holder<\/th><td>([^<]*)/.exec(html);
+  return m ? m[1].replace(/&amp;/g, "&") : "Mining right or application";
+};
+const paneZ = l => +(map.getPane(l.options.pane || "overlayPane").style.zIndex) || 0;
+function layersAt(latlng) {
+  const pt = map.latLngToLayerPoint(latlng), found = [];
+  map.eachLayer(l => {
+    if (!l._info || !l._renderer || !l._parts) return;
+    const hit = l instanceof L.Polygon
+      ? (l.options.fill === false ? L.Polyline.prototype._containsPoint.call(l, pt, true) : l._containsPoint(pt))
+      : l._containsPoint && l._containsPoint(pt);
+    if (hit) found.push(l);
+  });
+  return found.sort((a, b) => paneZ(b) - paneZ(a)).map(l => l._info);
+}
+let infoPopup = null;
+// Built once per click; the arrows only swap the text inside, so the buttons stay in place while clicked
+function infoContent(pages) {
+  let i = 0, title, n;
+  const el = document.createElement("div"), body = document.createElement("div");
+  body.className = "info-body";
+  const show = () => { body.innerHTML = pages[i]; body.scrollTop = 0; if (title) { title.textContent = infoTitle(pages[i]); n.textContent = `${i + 1} of ${pages.length}`; } };
+  if (pages.length > 1) {
+    const bar = document.createElement("div");
+    bar.className = "pager";
+    const btn = (txt, label, d) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = txt; b.title = label; b.setAttribute("aria-label", label);
+      b.addEventListener("click", ev => { ev.stopPropagation(); i = (i + d + pages.length) % pages.length; show(); });
+      return b;
+    };
+    title = document.createElement("span"); title.className = "pg-title";
+    n = document.createElement("span"); n.className = "pg-n";
+    bar.append(btn("\u2039", "Previous layer", -1), title, n, btn("\u203a", "Next layer", 1));
+    el.append(bar);
+  }
+  el.append(body);
+  show();
+  return el;
+}
+function showInfo(pages, latlng) {
+  const seen = new Set();
+  pages = pages.filter(h => !seen.has(h) && seen.add(h));
+  if (!pages.length) return;
+  infoPopup = L.popup({ maxWidth: 340, minWidth: 260, autoPanPadding: [20, 20] }).setLatLng(latlng).setContent(infoContent(pages));
+  infoPopup.openOn(map);
+}
+
 // ---------------------------------------------------------------- basemaps (off by default, like the current map)
 const BASEMAPS = {
   "None": null,
@@ -238,14 +294,32 @@ function dmprShapes(x) {
     group.clearLayers();
     if (map.getZoom() < x.minZoom) return;
     ctrl = new AbortController();
+    const cands = [];
     const b = map.getBounds();
     const q = new URLSearchParams({ geometry: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].join(","),
       geometryType: "esriGeometryEnvelope", inSR: 4326, spatialRel: "esriSpatialRelIntersects", outFields: Object.keys(x.fields).join(","),
       outSR: 4326, maxAllowableOffset: 40 / Math.pow(2, map.getZoom()) / 256, geometryPrecision: 6, resultRecordCount: 2000, f: "geojson" });
     fetch(`${DMPR}/${x.query}/query?${q}`, { signal: ctrl.signal }).then(r => r.json()).then(d => {
       L.geoJSON(d, { style: { pane: "live", color: x.color, weight: x.width, fill: true, fillOpacity: 0 },
-        onEachFeature: (f, l) => l.bindPopup(genericPopup(x.name(f.properties),
-          Object.fromEntries(Object.entries(x.fields).map(([k, n]) => [n, String(f.properties[k] ?? "").trim()])))) }).addTo(group);
+        onEachFeature: (f, l) => {
+          l.bindPopup(genericPopup(x.name(f.properties),
+            Object.fromEntries(Object.entries(x.fields).map(([k, n]) => [n, String(f.properties[k] ?? "").trim()]))));
+          // Farm number written on the shape, so no click is needed
+          if (!x.tag || map.getZoom() > (x.tagMaxZoom || 99)) return;
+          const text = String(x.tag(f.properties) ?? "").trim().replace(/(^|\/)0+(?=\d)/g, "$1");
+          if (!text || /^(\/|undefined|null)/.test(text)) return;
+          const bb = l.getBounds(), a = map.latLngToContainerPoint(bb.getSouthWest()), c = map.latLngToContainerPoint(bb.getNorthEast());
+          const w = Math.abs(c.x - a.x), h = Math.abs(a.y - c.y);
+          if (w < 6 * text.length + 12 || h < 18) return;  // shape too small on screen to hold its number
+          cands.push({ l, text, cx: (a.x + c.x) / 2, cy: (a.y + c.y) / 2, hw: 3.4 * text.length + 4, w: w * h });
+        } }).addTo(group);
+      // Biggest shapes first; a number is dropped if it would sit on top of one already written
+      const placed = [];
+      cands.sort((p, q) => q.w - p.w).forEach(k => {
+        if (placed.some(o => Math.abs(o.cx - k.cx) < o.hw + k.hw && Math.abs(o.cy - k.cy) < 11)) return;
+        placed.push(k);
+        k.l.bindTooltip(esc(k.text), { permanent: true, direction: "center", className: "farm-label", opacity: 1 });
+      });
     }).catch(() => {});
   };
   group.on("add", () => { map.on("moveend", load); load(); });
@@ -259,7 +333,7 @@ const Panel = L.Control.extend({
   onAdd() {
     const d = L.DomUtil.create("div", "layers-card");
     d.innerHTML = `<div class="layers-head"><h2>Map Layers</h2><button class="collapse-btn" title="Hide or show">&raquo;</button></div>
-      <div class="layers-body"><input class="search" type="search" placeholder="Search holder, code or farm"><div class="results"></div><div class="sections"></div></div>`;
+      <div class="layers-body"><input class="search" type="search" placeholder="Search holder, code, or farm name and number"><div class="results"></div><div class="sections"></div></div>`;
     L.DomEvent.disableClickPropagation(d);
     L.DomEvent.disableScrollPropagation(d);
     d.querySelector(".collapse-btn").onclick = () => d.classList.toggle("collapsed");
@@ -679,7 +753,16 @@ function townTiers() {
     if (want && !has) townGroup.addLayer(m); else if (!want && has) townGroup.removeLayer(m);
   });
 }
-map.on("zoomend", () => { townTiers(); townLabels(); });
+// National road shields: a few at country scale, fewer per screen as you zoom in
+const roadShields = [];  // { m, z, zx, group }
+function roadTiers() {
+  const zoom = map.getZoom();
+  roadShields.forEach(({ m, z, zx, group }) => {
+    const want = zoom >= z && zoom <= zx, has = group.hasLayer(m);
+    if (want && !has) group.addLayer(m); else if (!want && has) group.removeLayer(m);
+  });
+}
+map.on("zoomend", () => { townTiers(); roadTiers(); townLabels(); });
 const BG_STYLE = {
   africa: { pane: "africa", color: "rgb(124,124,124)", weight: 1, fillColor: "rgb(191,191,191)", fillOpacity: 1, interactive: false },
   south_africa: { pane: "sa", color: "rgb(35,35,35)", weight: 1, fillColor: "rgb(164,180,132)", fillOpacity: 1, interactive: false },
@@ -721,8 +804,10 @@ const refStyle = it => {
 };
 const refSw = it => ({ line: lineSw(it.color), outline: sq("transparent", it.color), point: dotSw(it.color, "#fff") }[it.kind]
   || sq(alpha(it.color, it.file.startsWith("buf_") ? .15 : .33), it.color));
+let infraSection = null;
 REFERENCE.forEach(group => {
   const s = section(group.title, false);
+  if (group.title === "Infrastructure") infraSection = s;
   if (group.title === "Protected area buffers") note(s, "Buffers the DMPR uses to screen applications near protected areas.");
   group.items.forEach(it => {
     let layer;
@@ -741,6 +826,36 @@ REFERENCE.forEach(group => {
   });
 });
 
+// National roads (N1, N2, N7 ...), from OpenStreetMap; drawn like a road with a numbered shield. Off by default.
+let roadData = null;
+const roadFile = () => roadData || (roadData = getJSON("national_roads"));
+const shieldIcon = ref => {
+  const n = ref.replace(/^N/, "");
+  return L.divIcon({ className: "n7-shield", iconSize: [24, 24], html: `<svg viewBox="0 0 24 24" width="24" height="24"><path d="M12 1.5 22.5 9 18.5 22H5.5L1.5 9z" fill="#2b6cc4" stroke="#fff" stroke-width="1.6"/><text x="12" y="17" text-anchor="middle" font-size="${n.length > 1 ? 11 : 13}" font-weight="700" font-family="Arial,sans-serif" fill="#ffd43b">${esc(n)}</text></svg>` });
+};
+function roadRow(label, keep, note) {
+  let layer;
+  const r = row(infraSection, label, lineSw("#e0b83a"), false, async on => {
+    if (!layer) {
+      const data = await roadFile();
+      layer = L.featureGroup();
+      const road = data.features.filter(f => !f.properties.shield && keep(f.properties.ref));
+      L.geoJSON(road, { style: { pane: "n7", color: "#8a6100", weight: 6, opacity: 1, interactive: false }, attribution: "National roads: &copy; OpenStreetMap contributors" }).addTo(layer);
+      L.geoJSON(road, { style: { pane: "n7", color: "#ffe27a", weight: 3.4, opacity: 1, interactive: false } }).addTo(layer);
+      data.features.filter(f => f.properties.shield && keep(f.properties.ref)).forEach(f => {
+        const m = L.marker([f.geometry.coordinates[1], f.geometry.coordinates[0]], { icon: shieldIcon(f.properties.ref), pane: "n7", interactive: false, keyboard: false });
+        roadShields.push({ m, z: f.properties.z, zx: f.properties.zx, group: layer });
+      });
+    }
+    on ? layer.addTo(map) : layer.remove();
+    roadTiers();
+  });
+  r.title = note;
+  return r;
+}
+roadRow("N7 (West Coast boundary)", ref => ref === "N7", "The N7 from Cape Town to the Namibian border: PTWC's formal boundary for the West Coast.");
+roadRow("Other national roads (N1, N2, N3 ...)", ref => ref !== "N7", "National roads from OpenStreetMap: N1 to N18 where mapped. N15 and N16 are not in the data.");
+
 // Live layers. Clicking the map (not one of our shapes) asks the DMPR server what is under the pointer.
 const liveOn = new Map();  // tile layer -> { ids, minZoom }
 LIVE.forEach(group => {
@@ -757,20 +872,15 @@ LIVE.forEach(group => {
   });
 });
 map.on("click", e => {
-  const t = e.originalEvent && e.originalEvent.target;
-  if (t && t.classList && t.classList.contains("leaflet-interactive")) return;
+  const local = layersAt(e.latlng);
   const ids = [...liveOn.values()].filter(v => map.getZoom() >= v.minZoom).flatMap(v => v.ids);
-  if (!ids.length) return;
+  if (!ids.length) return showInfo(local, e.latlng);
   const b = map.getBounds(), size = map.getSize();
   const q = new URLSearchParams({ geometry: `${e.latlng.lng},${e.latlng.lat}`, geometryType: "esriGeometryPoint", sr: 4326,
     layers: "all:" + ids.join(","), tolerance: 5, mapExtent: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].join(","),
     imageDisplay: `${size.x},${size.y},96`, returnGeometry: false, f: "json" });
-  fetch(`${DMPR}/identify?${q}`).then(r => r.json()).then(d => {
-    const res = (d.results || []).slice(0, 4);
-    if (!res.length) return;
-    L.popup({ maxHeight: 360 }).setLatLng(e.latlng)
-      .setContent(res.map(x => genericPopup(x.layerName, x.attributes)).join("<hr>")).openOn(map);
-  }).catch(() => {});
+  fetch(`${DMPR}/identify?${q}`).then(r => r.json()).then(d => d.results || []).catch(() => [])
+    .then(res => showInfo([...local, ...res.slice(0, 6).map(x => genericPopup(x.layerName, x.attributes))], e.latlng));
 });
 
 const bm = section("Basemap", false, false);
@@ -794,7 +904,50 @@ input.addEventListener("input", () => {
     };
     results.append(d);
   });
+  farmSearch(input.value, results);
 });
+
+// Farms by name and/or number, looked up on the DMPR server as you type (the farm shapes are not downloaded).
+// "paperclip 129" finds names containing paperclip with farm number 129; a name alone works too.
+let farmTimer, farmSeq = 0, farmHighlight = null;
+function farmSearch(text, box) {
+  clearTimeout(farmTimer);
+  const my = ++farmSeq;
+  const toks = text.trim().toUpperCase().replace(/['"%_\\]/g, " ").split(/\s+/).filter(Boolean);
+  const names = toks.filter(t => /[A-Z]/.test(t) && t.length >= 3), nums = toks.filter(t => /^\d{1,8}$/.test(t));
+  if (!names.length) return;
+  const holder = document.createElement("div");
+  holder.className = "farm-results";
+  holder.innerHTML = '<small class="farm-note">Searching DMPR farms…</small>';
+  box.append(holder);
+  farmTimer = setTimeout(() => {
+    const where = [...names.map(n => `UPPER(FARMNAME) LIKE '%${n}%'`), ...nums.map(n => `FARMNO='${n.padStart(8, "0")}'`)].join(" AND ");
+    const q = new URLSearchParams({ where, outFields: "FARMNAME,FARMNO,PROVINCE,SG_CODE", returnGeometry: true, outSR: 4326,
+      maxAllowableOffset: 0.0005, geometryPrecision: 5, resultRecordCount: 12, f: "geojson" });
+    fetch(`${DMPR}/25/query?${q}`).then(r => r.json()).then(d => {
+      if (my !== farmSeq) return;
+      holder.innerHTML = "";
+      const feats = d.features || [];
+      if (!feats.length) { holder.innerHTML = '<small class="farm-note">No DMPR farm found with that name and number. Try fewer letters.</small>'; return; }
+      feats.forEach(f => {
+        const p = f.properties, name = String(p.FARMNAME || "").replace(/\s+/g, " ").trim() || "(no name)";
+        const no = String(p.FARMNO || "").replace(/^0+(?=\d)/, "");
+        const el = document.createElement("div");
+        el.innerHTML = `${esc(name)}<small>Farm ${esc(no)} &middot; ${esc(p.PROVINCE || "")} &middot; DMPR</small>`;
+        el.onclick = () => {
+          const g = L.geoJSON(f);
+          if (farmHighlight) farmHighlight.remove();
+          farmHighlight = L.geoJSON(f, { style: { pane: "live", color: "#e8590c", weight: 3.5, fill: true, fillColor: "#ffd43b", fillOpacity: .25, interactive: false } }).addTo(map);
+          const cb = [...panel.getContainer().querySelectorAll("label")].find(l => /^Farms\b/.test(l.textContent.trim()));
+          if (cb && !cb.querySelector("input").checked) cb.querySelector("input").click();
+          map.fitBounds(g.getBounds(), { maxZoom: 14, padding: [60, 60] });
+          showInfo([genericPopup(name, { Farm: name, "Farm number": no, "SG code": p.SG_CODE, Province: p.PROVINCE })], g.getBounds().getCenter());
+        };
+        holder.append(el);
+      });
+    }).catch(() => { if (my === farmSeq) holder.innerHTML = '<small class="farm-note">The DMPR farm search did not answer. Try again.</small>'; });
+  }, 450);
+}
 
 // ---------------------------------------------------------------- left-hand buttons
 const Download = L.Control.extend({

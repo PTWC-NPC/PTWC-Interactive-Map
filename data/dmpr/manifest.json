@@ -1,10 +1,10 @@
 {
- "updated": "2026-11-09",
+ "updated": "2026-12-10",
  "source": "https://gis-mininglicense.dmpr.gov.za/arcgis/rest/services/indwe/indweOp/MapServer",
  "layers": {
-  "applications": 131,
+  "applications": 424,
   "rights_permits": 323,
-  "inactive_rights_permits": 580,
+  "inactive_rights_permits": 597,
   "sea_concessions": 85,
   "ramsar": 32,
   "botanical_garden": 10,
